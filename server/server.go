@@ -174,12 +174,18 @@ func Run(ctx context.Context, cfg Config) error {
 	listenConfig := &net.ListenConfig{}
 	grpcListener, err := listenConfig.Listen(ctx, "tcp", cfg.ListenAddress)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddress, err)
 	}
 	var healthListener net.Listener
 	if cfg.HealthAddress != "" {
 		if healthListener, err = listenConfig.Listen(ctx, "tcp", cfg.HealthAddress); err != nil {
 			_ = grpcListener.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
 			return fmt.Errorf("listen on %s: %w", cfg.HealthAddress, err)
 		}
 	}
@@ -226,7 +232,8 @@ func serve(ctx context.Context, cfg *Config, grpcListener, healthListener net.Li
 	return runErr
 }
 
-// stopGRPC lets open streams finish for up to shutdownTimeout, then closes them.
+// stopGRPC lets open streams finish for up to shutdownTimeout, then closes
+// their connections without waiting further for their handlers.
 func stopGRPC(grpcServer *grpc.Server) {
 	stopped := make(chan struct{})
 	go func() {
@@ -237,7 +244,6 @@ func stopGRPC(grpcServer *grpc.Server) {
 	case <-stopped:
 	case <-time.After(shutdownTimeout):
 		grpcServer.Stop()
-		<-stopped
 	}
 }
 
