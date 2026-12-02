@@ -1,6 +1,6 @@
 # Next Moca Envoy ExtProc
 
-This OCI Helm chart deploys only the thin Next Moca Envoy External Processing bridge. It does not include the hosted Next Moca selection, scanning, or enforcement engine.
+This OCI Helm chart deploys the Next Moca Envoy External Processing bridge, which connects an Envoy route to the hosted Next Moca Runtime Defense API.
 
 ## Prerequisites
 

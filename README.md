@@ -1,6 +1,6 @@
 # Next Moca Runtime Defense for Envoy
 
-This repository is a thin [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) bridge for the hosted Next Moca Runtime Defense API.
+This repository is an [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) bridge for the hosted Next Moca Runtime Defense API.
 
 It gives an Envoy route a last-hop control point before an AI-provider request leaves the gateway:
 
@@ -12,7 +12,7 @@ Agent or application request
   -> model provider
 ```
 
-The bridge contains **no Next Moca selection, scanning, or enforcement engine**. It only:
+The bridge:
 
 - translates supported provider request shapes into the hosted API contract;
 - validates the hosted response;
@@ -108,7 +108,7 @@ never include prompts, selected records, user data, API keys, or request IDs.
 
 The Kubernetes example in [`deploy/envoy-gateway`](deploy/envoy-gateway) deploys the bridge and attaches it to an `HTTPRoute` through an `EnvoyExtensionPolicy`.
 
-Build and publish the thin bridge image from this repository, then replace
+Build and publish the bridge image from this repository, then replace
 `REPLACE_WITH_PUBLISHED_BRIDGE_IMAGE` in `deployment.yaml` with that immutable
 image reference before applying the manifests.
 
@@ -138,6 +138,48 @@ Use `failOpen: false` with `quarantine` or `enforce` for a fail-closed security 
 | `NEXTMOCA_TIMEOUT` | `3s` | One hosted request deadline; no bridge retries |
 
 The bridge sends `x-nextmoca-decision`, `x-nextmoca-outcome`, token counts, and, when supplied, `x-nextmoca-selection-id` to the upstream provider as receipt headers. These headers are never returned to the original caller by the bridge.
+
+## Use as a Go Module
+
+The `server` package runs the same ExtProc server as the
+`nextmoca-envoy-extproc` command, so another distribution can ship a small
+`main.go` that imports this module:
+
+```go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/nextmoca/envoy-nextmoca-runtime-defense/server"
+)
+
+func main() {
+	cfg, err := server.LoadConfig(os.Getenv)
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Run(ctx, cfg); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+```
+
+`server.LoadConfig` reads the variables in the table above, plus
+`NEXTMOCA_EXTPROC_LISTEN_ADDRESS` (default `:9002`) and
+`NEXTMOCA_HEALTH_LISTEN_ADDRESS` (default `:8080`). Fields of `server.Config`
+can be overridden before `server.Run`; an empty `HealthAddress` runs without
+the `/healthz` and `/metrics` listener. `server.Run` returns `nil` after `ctx`
+is cancelled and returns an error as soon as the gRPC or health listener
+fails, so the process exits instead of running half-started.
 
 ## Deployment Recipes
 
@@ -174,7 +216,7 @@ make chart-test
 make e2e
 ```
 
-`make e2e` launches four local containers: Envoy, the thin bridge, a deterministic hosted-service fixture, and a provider fixture. It proves that Envoy buffers a real request, the ExtProc stream rewrites it, unsafe fixture text is absent from the forwarded request, and the provider receives the Next Moca receipt.
+`make e2e` launches four local containers: Envoy, the bridge, a deterministic hosted-service fixture, and a provider fixture. It proves that Envoy buffers a real request, the ExtProc stream rewrites it, unsafe fixture text is absent from the forwarded request, and the provider receives the Next Moca receipt.
 
 To verify the bridge against the real hosted API while retaining a local provider fixture:
 
@@ -203,10 +245,9 @@ It installs Istio `1.31.3` through the official Helm charts, injects an agent
 sidecar, applies a workload-scoped `EnvoyFilter`, and verifies that the sidecar
 forwards governed context plus Next Moca receipt headers to a provider fixture.
 
-## Verified Release Gate
+## Release Gate
 
-The following gate passed on October 30, 2026 for this repository's bridge,
-chart, and examples:
+Run the following before a release of the bridge, chart, and examples:
 
 ```bash
 go test ./... -count=1
