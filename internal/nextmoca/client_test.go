@@ -29,7 +29,7 @@ func TestHTTPClientSelectSendsContractAndValidatesResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewHTTPClient(Config{Endpoint: server.URL, APIKey: "test-key", Mode: "quarantine", MaxContextTokens: 8192, CapacityTokens: 128000})
+	client := NewHTTPClient(&Config{Endpoint: server.URL, APIKey: "test-key", Mode: "quarantine", MaxContextTokens: 8192, CapacityTokens: 128000})
 	response, err := client.Select(context.Background(), Request{
 		RequestID:  "request-1",
 		TaskPrompt: "What is the code?",
@@ -50,7 +50,7 @@ func TestHTTPClientRejectsMismatchedResponseRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewHTTPClient(Config{Endpoint: server.URL, APIKey: "test-key", Mode: "active", MaxContextTokens: 1, CapacityTokens: 1})
+	client := NewHTTPClient(&Config{Endpoint: server.URL, APIKey: "test-key", Mode: "active", MaxContextTokens: 1, CapacityTokens: 1})
 	_, err := client.Select(context.Background(), Request{RequestID: "request-1", TaskPrompt: "task"})
 	if err == nil {
 		t.Fatal("Select() error = nil, want contract error")
@@ -96,7 +96,7 @@ func TestSelectRetriesWithoutInstructionRecordsOnAnOlderService(t *testing.T) {
 		_, _ = writer.Write([]byte(`{"request_id":"` + body.RequestID + `","outcome":"stood_down","fallback_used":false,"rendered_context":"","tokens_before":0,"tokens_after":0,"tokens_saved":0,"engine_latency_ms":1,"selected":[]}`))
 	}))
 	defer server.Close()
-	client := NewHTTPClient(Config{Endpoint: server.URL, APIKey: "k", Mode: "quarantine", MaxContextTokens: 1, CapacityTokens: 1})
+	client := NewHTTPClient(&Config{Endpoint: server.URL, APIKey: "k", Mode: "quarantine", MaxContextTokens: 1, CapacityTokens: 1})
 	_, err := client.Select(context.Background(), Request{RequestID: "r", TaskPrompt: "p", Records: []Record{
 		{ID: "instruction-0", Kind: "instruction", Text: "system"},
 		{ID: "message-2", Kind: "tool_result", Text: "tool"},

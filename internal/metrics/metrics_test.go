@@ -3,8 +3,9 @@ package metrics
 import (
 	"testing"
 
-	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/policy"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/policy"
 )
 
 func TestObserveDecisionTracksBoundedOperationalSignals(t *testing.T) {
@@ -21,7 +22,7 @@ func TestObserveDecisionTracksBoundedOperationalSignals(t *testing.T) {
 		},
 	}
 
-	metrics.ObserveDecision("quarantine", decision)
+	metrics.ObserveDecision("quarantine", &decision)
 
 	if got := testutil.ToFloat64(metrics.decisions.WithLabelValues("quarantine", "transform", "selected", "selected")); got != 1 {
 		t.Fatalf("decision count = %v, want 1", got)
@@ -36,7 +37,7 @@ func TestObserveDecisionTracksBoundedOperationalSignals(t *testing.T) {
 
 func TestObserveDecisionBoundsUnknownResponseLabels(t *testing.T) {
 	metrics := New()
-	metrics.ObserveDecision("customer-controlled", policy.Decision{
+	metrics.ObserveDecision("customer-controlled", &policy.Decision{
 		Kind:   policy.Block,
 		Reason: "untrusted-reason-from-upstream",
 		Receipt: policy.Receipt{

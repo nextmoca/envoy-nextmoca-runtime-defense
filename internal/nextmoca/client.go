@@ -1,6 +1,5 @@
-// Package nextmoca is the thin, fail-configurable client for the hosted
-// Next Moca Runtime Defense API. It deliberately contains no selection or
-// security policy logic.
+// Package nextmoca is the fail-configurable client for the hosted Next Moca
+// Runtime Defense API: it sends records and a task, and validates the response.
 package nextmoca
 
 import (
@@ -24,6 +23,7 @@ const (
 	defaultCooldown = 30 * time.Second
 )
 
+// Config configures the hosted API client.
 type Config struct {
 	Endpoint         string
 	APIKey           string
@@ -37,6 +37,7 @@ type Config struct {
 	BreakerCooldown  time.Duration
 }
 
+// Record is one piece of candidate context sent for screening.
 type Record struct {
 	ID         string
 	Kind       string
@@ -45,12 +46,14 @@ type Record struct {
 	Text       string
 }
 
+// Request is one screening call.
 type Request struct {
 	RequestID  string
 	TaskPrompt string
 	Records    []Record
 }
 
+// SelectedRecord is a record returned by the hosted API with its excerpt.
 type SelectedRecord struct {
 	RecordID string `json:"record_id"`
 	Excerpt  string `json:"excerpt"`
@@ -64,6 +67,7 @@ type Instruction struct {
 	SecurityAction string `json:"security_action"`
 }
 
+// Response is the validated hosted API response.
 type Response struct {
 	RequestID       string
 	SelectionID     string
@@ -78,17 +82,24 @@ type Response struct {
 	Instructions    []Instruction
 }
 
+// Selector calls the hosted API.
 type Selector interface {
 	Select(context.Context, Request) (Response, error)
 }
 
+// Client is the HTTP Selector with a deadline per call and a circuit breaker.
 type Client struct {
 	config  Config
 	http    *http.Client
 	breaker *breaker
 }
 
-func NewHTTPClient(config Config) *Client {
+// NewHTTPClient returns a Client, applying defaults for unset timeouts and breaker settings.
+func NewHTTPClient(cfg *Config) *Client {
+	var config Config
+	if cfg != nil {
+		config = *cfg
+	}
 	if config.Timeout <= 0 {
 		config.Timeout = defaultTimeout
 	}
@@ -166,7 +177,7 @@ func (c *Client) selectOnce(ctx context.Context, request Request) (Response, err
 		c.breaker.Report(true)
 		return Response{}, fmt.Errorf("call hosted Next Moca: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
 		c.breaker.Report(httpResponse.StatusCode >= http.StatusInternalServerError)
 		if httpResponse.StatusCode == http.StatusBadRequest {

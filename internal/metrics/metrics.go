@@ -1,15 +1,17 @@
 // Package metrics exposes bounded, Prometheus-compatible operational signals
-// for the thin Envoy bridge. It never emits request content or identifiers.
+// for the Envoy bridge. It never emits request content or identifiers.
 package metrics
 
 import (
 	"net/http"
 
-	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/policy"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/policy"
 )
 
+// Metrics holds the bridge Prometheus collectors. Labels never carry request content.
 type Metrics struct {
 	registry             *prometheus.Registry
 	decisions            *prometheus.CounterVec
@@ -19,6 +21,7 @@ type Metrics struct {
 	engineLatencySeconds *prometheus.HistogramVec
 }
 
+// New returns Metrics with its own registry.
 func New() *Metrics {
 	metrics := &Metrics{registry: prometheus.NewRegistry()}
 	metrics.decisions = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -46,6 +49,7 @@ func New() *Metrics {
 	return metrics
 }
 
+// Handler serves the registry in the Prometheus text format.
 func (m *Metrics) Handler() http.Handler {
 	if m == nil {
 		return promhttp.Handler()
@@ -53,7 +57,8 @@ func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 }
 
-func (m *Metrics) ObserveDecision(mode string, decision policy.Decision) {
+// ObserveDecision records one request decision.
+func (m *Metrics) ObserveDecision(mode string, decision *policy.Decision) {
 	if m == nil {
 		return
 	}
@@ -72,6 +77,7 @@ func (m *Metrics) ObserveDecision(mode string, decision policy.Decision) {
 	}
 }
 
+// ObserveBlock records one blocked request.
 func (m *Metrics) ObserveBlock(reason string) {
 	if m == nil {
 		return

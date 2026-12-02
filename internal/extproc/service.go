@@ -1,4 +1,4 @@
-// Package extproc implements Envoy's External Processing service as a thin
+// Package extproc implements Envoy's External Processing service as a
 // protocol bridge to the hosted Next Moca Runtime Defense API.
 package extproc
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,12 +15,14 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	envoyextproc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/adapter"
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/metrics"
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/nextmoca"
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/policy"
 )
 
+// Config holds the bridge settings that are applied to every request.
 type Config struct {
 	Mode             string
 	RequestAdapter   string
@@ -30,6 +33,7 @@ type Config struct {
 	OperatingPoint   string
 }
 
+// Server implements the Envoy ExternalProcessor service.
 type Server struct {
 	envoyextproc.UnimplementedExternalProcessorServer
 	config   Config
@@ -37,7 +41,12 @@ type Server struct {
 	metrics  *metrics.Metrics
 }
 
-func NewServer(config Config, selector nextmoca.Selector, reported ...*metrics.Metrics) *Server {
+// NewServer returns a Server that screens requests through selector.
+func NewServer(cfg *Config, selector nextmoca.Selector, reported ...*metrics.Metrics) *Server {
+	var config Config
+	if cfg != nil {
+		config = *cfg
+	}
 	if config.Mode == "" {
 		config.Mode = "shadow"
 	}
@@ -66,12 +75,13 @@ func NewServer(config Config, selector nextmoca.Selector, reported ...*metrics.M
 	return &Server{config: config, selector: selector, metrics: telemetry}
 }
 
+// Process handles one Envoy ext_proc stream.
 func (s *Server) Process(stream envoyextproc.ExternalProcessor_ProcessServer) error {
 	var requestContentType string
 	var requestHeaders http.Header
 	for {
 		request, err := stream.Recv()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -125,34 +135,34 @@ func (s *Server) processRequestBody(ctx context.Context, body []byte, endOfStrea
 		return s.unsupported("context_security_unsupported_request")
 	}
 	if request.CandidateCount() == 0 && request.InstructionCount() == 0 {
-		s.metrics.ObserveDecision(s.config.Mode, policy.Decision{Kind: policy.PassThrough, Reason: "no_candidate_context"})
-		return bodyResponse(nil, receiptHeaders(policy.Receipt{Reason: "no_candidate_context"}))
+		s.metrics.ObserveDecision(s.config.Mode, &policy.Decision{Kind: policy.PassThrough, Reason: "no_candidate_context"})
+		return bodyResponse(nil, receiptHeaders(&policy.Receipt{Reason: "no_candidate_context"}))
 	}
 
 	response, selectErr := s.selector.Select(ctx, nextmoca.Request{
 		RequestID: newRequestID(), TaskPrompt: request.TaskPrompt, Records: request.Records,
 	})
-	decision := policy.Decide(policy.Settings{Mode: s.config.Mode, OnSelectionError: s.config.OnSelectionError}, body, request, response, selectErr)
+	decision := policy.Decide(policy.Settings{Mode: s.config.Mode, OnSelectionError: s.config.OnSelectionError}, body, &request, &response, selectErr)
 	if selectErr == nil {
-		decision = policy.ApplyInstructions(s.config.Mode, body, request, response, decision)
+		decision = policy.ApplyInstructions(s.config.Mode, body, &request, &response, decision)
 	}
-	s.metrics.ObserveDecision(s.config.Mode, decision)
+	s.metrics.ObserveDecision(s.config.Mode, &decision)
 	if decision.Kind == policy.Block {
 		return blockResponse(decision.Reason)
 	}
 	if decision.Kind == policy.Transform {
-		return bodyResponse(decision.Body, receiptHeaders(decision.Receipt))
+		return bodyResponse(decision.Body, receiptHeaders(&decision.Receipt))
 	}
-	return bodyResponse(nil, receiptHeaders(decision.Receipt))
+	return bodyResponse(nil, receiptHeaders(&decision.Receipt))
 }
 
 func (s *Server) unsupported(reason string) *envoyextproc.ProcessingResponse {
 	if screeningMode(s.config.Mode) && strings.EqualFold(s.config.UnsupportedShape, "block") {
-		s.metrics.ObserveDecision(s.config.Mode, policy.Decision{Kind: policy.Block, Reason: reason})
+		s.metrics.ObserveDecision(s.config.Mode, &policy.Decision{Kind: policy.Block, Reason: reason})
 		return blockResponse(reason)
 	}
-	s.metrics.ObserveDecision(s.config.Mode, policy.Decision{Kind: policy.PassThrough, Reason: reason})
-	return bodyResponse(nil, receiptHeaders(policy.Receipt{Reason: reason}))
+	s.metrics.ObserveDecision(s.config.Mode, &policy.Decision{Kind: policy.PassThrough, Reason: reason})
+	return bodyResponse(nil, receiptHeaders(&policy.Receipt{Reason: reason}))
 }
 
 func continueHeaders() *envoyextproc.ProcessingResponse {
@@ -198,7 +208,7 @@ func blockResponse(reason string) *envoyextproc.ProcessingResponse {
 	}}
 }
 
-func receiptHeaders(receipt policy.Receipt) *envoyextproc.HeaderMutation {
+func receiptHeaders(receipt *policy.Receipt) *envoyextproc.HeaderMutation {
 	values := map[string]string{
 		"x-nextmoca-decision":      receipt.Reason,
 		"x-nextmoca-outcome":       receipt.Outcome,
