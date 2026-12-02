@@ -56,3 +56,15 @@ func TestHTTPClientRejectsMismatchedResponseRequestID(t *testing.T) {
 		t.Fatal("Select() error = nil, want contract error")
 	}
 }
+
+func TestDecodeResponseReadsInstructions(t *testing.T) {
+	raw := []byte(`{"request_id":"r","outcome":"stood_down","fallback_used":false,"rendered_context":"","tokens_before":0,"tokens_after":0,"tokens_saved":0,"engine_latency_ms":1,"selected":[],` +
+		`"instructions":[{"record_id":"instruction-0","text":"kept","security_action":"quarantine","findings_count":1}]}`)
+	response, err := decodeResponse(raw, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Instructions) != 1 || response.Instructions[0] != (Instruction{RecordID: "instruction-0", Text: "kept", SecurityAction: "quarantine"}) {
+		t.Fatalf("instructions = %#v", response.Instructions)
+	}
+}

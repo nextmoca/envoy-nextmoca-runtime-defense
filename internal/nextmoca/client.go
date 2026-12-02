@@ -59,6 +59,14 @@ type SelectedRecord struct {
 	Excerpt  string `json:"excerpt"`
 }
 
+// Instruction is one entry of the response's instructions[] block: the text to
+// write back for an instruction record.
+type Instruction struct {
+	RecordID       string `json:"record_id"`
+	Text           string `json:"text"`
+	SecurityAction string `json:"security_action"`
+}
+
 // Response is the validated hosted API response.
 type Response struct {
 	RequestID       string
@@ -71,6 +79,7 @@ type Response struct {
 	EngineLatencyMS float64
 	FallbackUsed    bool
 	Selected        []SelectedRecord
+	Instructions    []Instruction
 }
 
 // Selector calls the hosted API.
@@ -216,6 +225,7 @@ func decodeResponse(raw []byte, expectedRequestID string) (Response, error) {
 		TokensSaved     *int             `json:"tokens_saved"`
 		EngineLatencyMS *float64         `json:"engine_latency_ms"`
 		Selected        []SelectedRecord `json:"selected"`
+		Instructions    []Instruction    `json:"instructions"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return Response{}, fmt.Errorf("decode select response: %w", err)
@@ -235,7 +245,7 @@ func decodeResponse(raw []byte, expectedRequestID string) (Response, error) {
 		RequestID: wire.RequestID, Outcome: wire.Outcome, FallbackUsed: *wire.FallbackUsed,
 		RenderedContext: *wire.RenderedContext, TokensBefore: *wire.TokensBefore,
 		TokensAfter: *wire.TokensAfter, TokensSaved: *wire.TokensSaved,
-		EngineLatencyMS: *wire.EngineLatencyMS, Selected: wire.Selected,
+		EngineLatencyMS: *wire.EngineLatencyMS, Selected: wire.Selected, Instructions: wire.Instructions,
 	}, nil
 }
 

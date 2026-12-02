@@ -124,6 +124,41 @@ func sanitized(mode string, original []byte, request Rewriter, response *nextmoc
 	return transform(body, "sanitized_fallback", receipt)
 }
 
+// InstructionRewriter writes the service's instructions[] text back into the
+// request body.
+type InstructionRewriter interface {
+	RewriteInstructions([]byte, map[string]string) ([]byte, bool, error)
+}
+
+// ApplyInstructions writes quarantined instruction text (system and developer
+// prompts, tool descriptions) over the decided body. It applies only in a
+// screening mode and never to a blocked request; an entry the service did not
+// return leaves its field unchanged, and a failed write keeps the decision.
+func ApplyInstructions(mode string, original []byte, request InstructionRewriter, response *nextmoca.Response, decision Decision) Decision {
+	if decision.Kind == Block || !isScreeningMode(strings.ToLower(mode)) || len(response.Instructions) == 0 {
+		return decision
+	}
+	texts := make(map[string]string, len(response.Instructions))
+	for _, instruction := range response.Instructions {
+		if strings.EqualFold(instruction.SecurityAction, "quarantine") {
+			texts[instruction.RecordID] = instruction.Text
+		}
+	}
+	base := original
+	if decision.Kind == Transform {
+		base = decision.Body
+	}
+	body, changed, err := request.RewriteInstructions(base, texts)
+	if err != nil || !changed {
+		return decision
+	}
+	reason := decision.Reason
+	if decision.Kind != Transform {
+		reason = "instructions_quarantined"
+	}
+	return transform(body, reason, &decision.Receipt)
+}
+
 func isScreeningMode(mode string) bool { return mode == "quarantine" || mode == "enforce" }
 
 func pass(body []byte, reason string, receipt *Receipt) Decision {

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/nextmoca"
 	"net/http"
 	"reflect"
 	"strings"
@@ -232,11 +233,19 @@ func TestToolLoopShapesAreScreened(t *testing.T) {
 			if request.TaskPrompt != test.task {
 				t.Fatalf("task = %q, want %q", request.TaskPrompt, test.task)
 			}
-			if len(request.Records) != len(test.records) {
-				t.Fatalf("records = %#v, want %d", request.Records, len(test.records))
+			// Instruction records (system text, tool descriptions) are covered by
+			// instructions_test.go; these cases pin the context records.
+			var records []nextmoca.Record
+			for _, record := range request.Records {
+				if record.Kind != kindInstruction {
+					records = append(records, record)
+				}
+			}
+			if len(records) != len(test.records) {
+				t.Fatalf("records = %#v, want %d", records, len(test.records))
 			}
 			for i, want := range test.records {
-				got := request.Records[i]
+				got := records[i]
 				if got.ID != want.id || got.Kind != want.kind || got.SourceKind != want.sourceKind || got.Text != want.text {
 					t.Fatalf("record %d = %#v, want %+v", i, got, want)
 				}
