@@ -159,37 +159,52 @@ func (c *Config) Validate() error {
 
 // Run serves the ExternalProcessor on cfg.ListenAddress, and /healthz and
 // /metrics on cfg.HealthAddress when it is set, until ctx is done or either
-// server fails. It returns nil after a shutdown requested through ctx, and
-// the failure otherwise.
+// server fails. It returns an error when the configuration is invalid, when
+// an address cannot be bound, or when a server fails while serving. After a
+// shutdown requested through ctx it returns nil; open streams get a grace
+// period of a few seconds before they are closed.
 func Run(ctx context.Context, cfg Config) error {
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.ListenAddress)
+	if ctx.Err() != nil {
+		return nil
+	}
+	listenConfig := &net.ListenConfig{}
+	grpcListener, err := listenConfig.Listen(ctx, "tcp", cfg.ListenAddress)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddress, err)
 	}
-	return serve(ctx, &cfg, listener)
+	var healthListener net.Listener
+	if cfg.HealthAddress != "" {
+		if healthListener, err = listenConfig.Listen(ctx, "tcp", cfg.HealthAddress); err != nil {
+			_ = grpcListener.Close()
+			return fmt.Errorf("listen on %s: %w", cfg.HealthAddress, err)
+		}
+	}
+	return serve(ctx, &cfg, grpcListener, healthListener)
 }
 
-func serve(ctx context.Context, cfg *Config, listener net.Listener) error {
+// serve runs the servers on the given listeners. A nil healthListener runs
+// without the health server.
+func serve(ctx context.Context, cfg *Config, grpcListener, healthListener net.Listener) error {
 	telemetry := metrics.New()
 	grpcServer := newGRPCServer(cfg, telemetry)
 	failed := make(chan error, 2)
 
 	var health *http.Server
-	if cfg.HealthAddress != "" {
-		health = &http.Server{Addr: cfg.HealthAddress, Handler: managementHandler(telemetry), ReadHeaderTimeout: 5 * time.Second}
+	if healthListener != nil {
+		health = &http.Server{Handler: managementHandler(telemetry), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
-			if err := health.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := health.Serve(healthListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				failed <- fmt.Errorf("health endpoint: %w", err)
 			}
 		}()
 	}
 	go func() {
-		slog.Info("Next Moca Envoy ExtProc listening", "address", listener.Addr().String(), "mode", cfg.Mode, "adapter", cfg.RequestAdapter)
-		if err := grpcServer.Serve(listener); err != nil {
+		slog.Info("Next Moca Envoy ExtProc listening", "address", grpcListener.Addr().String(), "mode", cfg.Mode, "adapter", cfg.RequestAdapter)
+		if err := grpcServer.Serve(grpcListener); err != nil {
 			failed <- fmt.Errorf("gRPC server: %w", err)
 		}
 	}()
@@ -199,15 +214,31 @@ func serve(ctx context.Context, cfg *Config, listener net.Listener) error {
 	case <-ctx.Done():
 	case runErr = <-failed:
 	}
-	grpcServer.GracefulStop()
+	stopGRPC(grpcServer)
 	if health != nil {
 		shutdownContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 		defer cancel()
-		if err := health.Shutdown(shutdownContext); runErr == nil {
-			runErr = err
+		if err := health.Shutdown(shutdownContext); err != nil {
+			slog.Warn("health endpoint shutdown", "error", err)
+			_ = health.Close()
 		}
 	}
 	return runErr
+}
+
+// stopGRPC lets open streams finish for up to shutdownTimeout, then closes them.
+func stopGRPC(grpcServer *grpc.Server) {
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(shutdownTimeout):
+		grpcServer.Stop()
+		<-stopped
+	}
 }
 
 func newGRPCServer(cfg *Config, telemetry *metrics.Metrics) *grpc.Server {

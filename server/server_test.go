@@ -107,47 +107,54 @@ func TestRunReturnsListenFailure(t *testing.T) {
 	require.ErrorContains(t, err, "listen on")
 }
 
-func TestRunExitsWhenTheHealthServerFails(t *testing.T) {
+func TestRunReturnsHealthListenFailure(t *testing.T) {
 	busy := listen(t)
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(t.Context(), Config{APIKey: "k", ListenAddress: "127.0.0.1:0", HealthAddress: busy.Addr().String()})
-	}()
-	select {
-	case err := <-done:
-		require.ErrorContains(t, err, "health endpoint")
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after the health server failed")
-	}
+	err := Run(t.Context(), Config{APIKey: "k", ListenAddress: "127.0.0.1:0", HealthAddress: busy.Addr().String()})
+	require.ErrorContains(t, err, "listen on")
 }
 
-func TestRunExitsWhenTheGRPCServerFails(t *testing.T) {
-	listener := listen(t)
-	require.NoError(t, listener.Close())
+func TestRunReturnsNilForAnAlreadyCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, Run(ctx, Config{APIKey: "k", ListenAddress: "127.0.0.1:0"}))
+}
+
+func TestServeExitsWhenTheHealthServerFails(t *testing.T) {
+	health := listen(t)
+	require.NoError(t, health.Close())
+	requireServeError(t, listen(t), health, "health endpoint")
+}
+
+func TestServeExitsWhenTheGRPCServerFails(t *testing.T) {
+	grpcListener := listen(t)
+	require.NoError(t, grpcListener.Close())
+	requireServeError(t, grpcListener, nil, "gRPC server")
+}
+
+func requireServeError(t *testing.T, grpcListener, healthListener net.Listener, want string) {
+	t.Helper()
 	cfg := Config{APIKey: "k"}
 	cfg = cfg.withDefaults()
 	done := make(chan error, 1)
-	go func() { done <- serve(t.Context(), &cfg, listener) }()
+	go func() { done <- serve(t.Context(), &cfg, grpcListener, healthListener) }()
 	select {
 	case err := <-done:
-		require.ErrorContains(t, err, "gRPC server")
+		require.ErrorContains(t, err, want)
 	case <-time.After(10 * time.Second):
-		t.Fatal("serve did not return after the gRPC server failed")
+		t.Fatalf("serve did not return after the %s failed", want)
 	}
 }
 
-func TestRunStopsCleanlyWhenTheContextIsDone(t *testing.T) {
+func TestServeStopsCleanlyWhenTheContextIsDone(t *testing.T) {
 	health := listen(t)
-	healthAddress := health.Addr().String()
-	require.NoError(t, health.Close())
-
+	client := &http.Client{Timeout: time.Second}
+	cfg := Config{APIKey: "k"}
+	cfg = cfg.withDefaults()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{APIKey: "k", ListenAddress: "127.0.0.1:0", HealthAddress: healthAddress})
-	}()
+	go func() { done <- serve(ctx, &cfg, listen(t), health) }()
 	require.Eventually(t, func() bool {
-		response, err := http.Get("http://" + healthAddress + "/healthz")
+		response, err := client.Get("http://" + health.Addr().String() + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -159,7 +166,35 @@ func TestRunStopsCleanlyWhenTheContextIsDone(t *testing.T) {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after the context was cancelled")
+		t.Fatal("serve did not return after the context was cancelled")
+	}
+}
+
+func TestServeClosesStreamsThatOutliveTheShutdownGracePeriod(t *testing.T) {
+	grpcListener := listen(t)
+	cfg := Config{APIKey: "k"}
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, &cfg, grpcListener, nil) }()
+
+	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	stream, err := extprocv3.NewExternalProcessorClient(conn).Process(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+		RequestHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{}},
+	}}))
+	_, err = stream.Recv()
+	require.NoError(t, err)
+
+	cancel() // the stream stays open
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(shutdownTimeout + 10*time.Second):
+		t.Fatal("serve did not return while a stream stayed open")
 	}
 }
 
@@ -206,7 +241,7 @@ func process(t *testing.T, endpoint string, body []byte) *extprocv3.ProcessingRe
 	listener := listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, &cfg, listener) }()
+	go func() { done <- serve(ctx, &cfg, listener, nil) }()
 	t.Cleanup(func() {
 		cancel()
 		require.NoError(t, <-done)
