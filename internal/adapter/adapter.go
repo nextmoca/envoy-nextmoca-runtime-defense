@@ -741,9 +741,9 @@ func geminiDataField(part map[string]any) (field, key string, err error) {
 }
 
 // geminiFunctionResponse returns the text the model reads from a
-// functionResponse part. Gemini treats a string "output" key as the function
-// output; otherwise the whole response object is the output, and the record
-// is its JSON text. A rewritten whole object is written back as the
+// functionResponse part. A response whose only key is a string "output" is
+// read as that string; any other response object (including one that also
+// carries "error" or other keys) is read as its JSON text. A rewritten whole object is written back as the
 // replacement object when the replacement is a JSON object, and as
 // {"output": replacement} otherwise.
 func geminiFunctionResponse(value any, partIndex int, key string, base textSlot) (textSlot, func(string) any, error) {
@@ -757,7 +757,7 @@ func geminiFunctionResponse(value any, partIndex int, key string, base textSlot)
 	}
 	slot := base
 	slot.toolText = true
-	if output, ok := response["output"].(string); ok {
+	if output, ok := response["output"].(string); ok && len(response) == 1 {
 		slot.source += "." + key + ".response.output"
 		slot.path, slot.text = []any{"parts", partIndex, key, "response", "output"}, output
 		return slot, nil, nil

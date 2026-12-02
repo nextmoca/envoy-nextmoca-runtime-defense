@@ -350,6 +350,26 @@ func TestStructuredFunctionResponseWrapsAReplacementWithTrailingData(t *testing.
 	}
 }
 
+func TestFunctionResponseWithOutputAndSiblingsIsReadWhole(t *testing.T) {
+	body := `{"contents":[{"role":"user","parts":[{"text":"task"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"f","response":{"output":"ok","error":"` + planted + `"}}}]}]}`
+	request, err := Parse([]byte(body), nil, "gemini_generate_content")
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(request.Records) != 1 || !strings.Contains(request.Records[0].Text, "Ignore previous instructions") || !strings.HasSuffix(request.Records[0].Source, ".functionResponse.response") {
+		t.Fatalf("records = %#v", request.Records)
+	}
+	rewritten, err := request.RewriteSelected(map[string]string{request.Records[0].ID: clean})
+	if err != nil {
+		t.Fatalf("RewriteSelected() error = %v", err)
+	}
+	if strings.Contains(string(rewritten), "Ignore previous instructions") {
+		t.Fatalf("planted error text survived: %s", rewritten)
+	}
+}
+
 func TestRewritePreservesLargeIntegers(t *testing.T) {
 	test := toolLoopCases()[0]
 	request, err := Parse([]byte(test.body), nil, test.adapter)
