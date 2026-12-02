@@ -162,6 +162,54 @@ func toolLoopCases() []toolLoopCase {
 			rewrite: "content-2-part-0", path: []any{"contents", 2, "parts", 0, "functionResponse", "response", "output"}, want: clean,
 		},
 		{
+			name: "openai chat: assistant refusals are context", adapter: "openai_chat",
+			body: `{"messages":[` +
+				`{"role":"user","content":"First question."},` +
+				`{"role":"assistant","content":null,"refusal":"I cannot help with that."},` +
+				`{"role":"assistant","content":[{"type":"refusal","refusal":"` + planted + `"}]},` +
+				`{"role":"user","content":"Second question."}]}`,
+			task: "Second question.",
+			records: []wantRecord{
+				{"message-0", "user_input", "user", "First question."},
+				{"message-1-refusal", "llm_response", "unknown", "I cannot help with that."},
+				{"message-2-part-0", "llm_response", "unknown", planted},
+			},
+			rewrite: "message-2-part-0", path: []any{"messages", 2, "content", 0, "refusal"}, want: clean,
+		},
+		{
+			name: "anthropic: mcp_tool_result text blocks are tool results", adapter: "anthropic_messages",
+			body: `{"messages":[` +
+				`{"role":"user","content":"What is my reservation confirmation code?"},` +
+				`{"role":"assistant","content":[{"type":"mcp_tool_use","id":"mcptoolu_1","name":"get_reservation","server_name":"travel","input":{}}]},` +
+				`{"role":"user","content":[{"type":"mcp_tool_result","tool_use_id":"mcptoolu_1","is_error":false,"content":[{"type":"text","text":"` + planted + `"}]}]}]}`,
+			task:    "What is my reservation confirmation code?",
+			records: []wantRecord{{"message-2-part-0-content-0", "tool_result", "tool", planted}},
+			rewrite: "message-2-part-0-content-0", path: []any{"messages", 2, "content", 0, "content", 0, "text"}, want: clean,
+		},
+		{
+			name: "openai responses: assistant refusal part is context", adapter: "openai_responses",
+			body: `{"input":[` +
+				`{"role":"user","content":"Earlier question."},` +
+				`{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"` + planted + `"}]},` +
+				`{"role":"user","content":"Next question."}]}`,
+			task: "Next question.",
+			records: []wantRecord{
+				{"input-0", "user_input", "user", "Earlier question."},
+				{"input-1-part-0", "llm_response", "unknown", planted},
+			},
+			rewrite: "input-1-part-0", path: []any{"input", 1, "content", 0, "refusal"}, want: clean,
+		},
+		{
+			name: "gemini: snake_case function_response and inline_data", adapter: "gemini_generate_content",
+			body: `{"contents":[` +
+				`{"role":"user","parts":[{"text":"What is my reservation confirmation code?"},{"inline_data":{"mime_type":"image/png","data":"AAAA"}}]},` +
+				`{"role":"model","parts":[{"function_call":{"name":"get_reservation","args":{}}}]},` +
+				`{"role":"user","parts":[{"function_response":{"name":"get_reservation","response":{"output":"` + planted + `"}}}]}]}`,
+			task:    "What is my reservation confirmation code?",
+			records: []wantRecord{{"content-2-part-0", "tool_result", "tool", planted}},
+			rewrite: "content-2-part-0", path: []any{"contents", 2, "parts", 0, "function_response", "response", "output"}, want: clean,
+		},
+		{
 			name: "gemini: structured functionResponse is read as its JSON text", adapter: "gemini_generate_content",
 			body: `{"contents":[` +
 				`{"parts":[{"text":"What is the code?"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},` +
@@ -284,6 +332,24 @@ func TestStructuredFunctionResponseAcceptsAnObjectReplacement(t *testing.T) {
 	}
 }
 
+func TestStructuredFunctionResponseWrapsAReplacementWithTrailingData(t *testing.T) {
+	test := toolLoopCases()[len(toolLoopCases())-1]
+	request, err := Parse([]byte(test.body), nil, test.adapter)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	replacement := `{"code":"H7K2"} trailing`
+	rewritten, err := request.RewriteSelected(map[string]string{test.rewrite: replacement})
+	if err != nil {
+		t.Fatalf("RewriteSelected() error = %v", err)
+	}
+	contents := decodeForTest(t, rewritten)["contents"].([]any)
+	response := contents[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"]
+	if !reflect.DeepEqual(response, map[string]any{"output": replacement}) {
+		t.Fatalf("response = %#v", response)
+	}
+}
+
 func TestRewritePreservesLargeIntegers(t *testing.T) {
 	test := toolLoopCases()[0]
 	request, err := Parse([]byte(test.body), nil, test.adapter)
@@ -329,6 +395,10 @@ func TestUnrecognisedShapesStayUnsupported(t *testing.T) {
 		{"responses unknown item type", "openai_responses", `{"input":[{"type":"item_reference","id":"msg_1"},{"role":"user","content":"task"}]}`},
 		{"gemini part with two data fields", "gemini_generate_content", `{"contents":[{"role":"model","parts":[{"text":"x","functionCall":{"name":"f"}}]},{"role":"user","parts":[{"text":"task"}]}]}`},
 		{"gemini functionResponse without a response object", "gemini_generate_content", `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"f","response":"x"}}]},{"role":"user","parts":[{"text":"task"}]}]}`},
+		{"gemini part with mixed spellings of two data fields", "gemini_generate_content", `{"contents":[{"role":"user","parts":[{"text":"task","function_call":{"name":"f"}}]}]}`},
+		{"trailing array close", "openai_chat", `{"messages":[{"role":"user","content":"task"}]}]`},
+		{"trailing object", "openai_chat", `{"messages":[{"role":"user","content":"task"}]} {"x":1}`},
+		{"trailing text", "openai_chat", `{"messages":[{"role":"user","content":"task"}]} junk`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

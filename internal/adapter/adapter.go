@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -181,6 +182,7 @@ type textSlot struct {
 	path     []any  // relative to the message object
 	text     string
 	toolText bool // the text is a tool or function result, not authored by the message role
+	refusal  bool // the text is a model refusal, never part of a task
 }
 
 // --- OpenAI Chat Completions ---------------------------------------------
@@ -244,15 +246,12 @@ func parseOpenAIChat(body map[string]any) (Request, error) {
 // openAIChatContent returns the text fields of an OpenAI chat message. Null
 // or absent content (an assistant turn that only calls tools) has none.
 func openAIChatContent(message map[string]any, index int) ([]textSlot, error) {
-	content, exists := message["content"]
-	if !exists || content == nil {
-		return nil, nil
-	}
-	switch value := content.(type) {
+	var slots []textSlot
+	switch value := message["content"].(type) {
+	case nil:
 	case string:
-		return []textSlot{{path: []any{"content"}, text: value}}, nil
+		slots = append(slots, textSlot{path: []any{"content"}, text: value})
 	case []any:
-		var slots []textSlot
 		for partIndex, partValue := range value {
 			part, ok := object(partValue)
 			if !ok {
@@ -260,25 +259,33 @@ func openAIChatContent(message map[string]any, index int) ([]textSlot, error) {
 			}
 			partType, _ := part["type"].(string)
 			switch partType {
-			case "text":
-				text, ok := part["text"].(string)
+			case "text", "refusal":
+				text, ok := part[partType].(string)
 				if !ok {
-					return nil, fmt.Errorf("openai.messages[%d].content[%d] text is not a string", index, partIndex)
+					return nil, fmt.Errorf("openai.messages[%d].content[%d] %s is not a string", index, partIndex, partType)
 				}
 				slots = append(slots, textSlot{
 					suffix: fmt.Sprintf("-part-%d", partIndex), source: fmt.Sprintf(".content[%d]", partIndex),
-					path: []any{"content", partIndex, "text"}, text: text,
+					path: []any{"content", partIndex, partType}, text: text, refusal: partType == "refusal",
 				})
-			case "image_url", "input_audio", "file", "refusal":
+			case "image_url", "input_audio", "file":
 				// Non-text parts are left unchanged.
 			default:
 				return nil, fmt.Errorf("openai.messages[%d].content[%d] has unsupported type %q", index, partIndex, partType)
 			}
 		}
-		return slots, nil
 	default:
 		return nil, fmt.Errorf("openai.messages[%d] content must be a string, array or null", index)
 	}
+	// An assistant turn may carry its refusal in a top-level field.
+	switch refusal := message["refusal"].(type) {
+	case nil:
+	case string:
+		slots = append(slots, textSlot{suffix: "-refusal", source: ".refusal", path: []any{"refusal"}, text: refusal, refusal: true})
+	default:
+		return nil, fmt.Errorf("openai.messages[%d] refusal is not a string", index)
+	}
+	return slots, nil
 }
 
 func openAIRoleRecord(role string) (kind, sourceKind string, candidate bool) {
@@ -362,7 +369,7 @@ var anthropicSkippedBlocks = map[string]bool{
 	"web_search_tool_result": true, "web_fetch_tool_result": true,
 	"code_execution_tool_result": true, "bash_code_execution_tool_result": true,
 	"text_editor_code_execution_tool_result": true, "mcp_tool_use": true,
-	"mcp_tool_result": true, "container_upload": true,
+	"container_upload": true,
 }
 
 func anthropicContent(message map[string]any, index int) ([]textSlot, error) {
@@ -391,7 +398,7 @@ func anthropicContent(message map[string]any, index int) ([]textSlot, error) {
 					suffix: fmt.Sprintf("-part-%d", blockIndex), source: fmt.Sprintf(".content[%d]", blockIndex),
 					path: []any{"content", blockIndex, "text"}, text: text,
 				})
-			case blockType == "tool_result":
+			case blockType == "tool_result" || blockType == "mcp_tool_result":
 				toolSlots, err := anthropicToolResult(block, index, blockIndex)
 				if err != nil {
 					return nil, err
@@ -408,8 +415,8 @@ func anthropicContent(message map[string]any, index int) ([]textSlot, error) {
 	}
 }
 
-// anthropicToolResult returns the text of a tool_result block: its string
-// content, or each text block of its content array.
+// anthropicToolResult returns the text of a tool_result or mcp_tool_result
+// block: its string content, or each text block of its content array.
 func anthropicToolResult(block map[string]any, index, blockIndex int) ([]textSlot, error) {
 	suffix := fmt.Sprintf("-part-%d", blockIndex)
 	source := fmt.Sprintf(".content[%d].content", blockIndex)
@@ -501,7 +508,7 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 			default:
 				return Request{}, fmt.Errorf("openai input[%d] has unsupported role %q", index, role)
 			}
-			slots, err := responsesContent(item, "content", index, "input_text", "output_text")
+			slots, err := responsesContent(item, "content", index, "input_text", "output_text", "refusal")
 			if err != nil {
 				return Request{}, err
 			}
@@ -542,8 +549,9 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 }
 
 // responsesContent returns the text of a Responses item field that is a
-// string or an array of typed parts. textTypes names the part types whose
-// "text" is read; image, file, audio and refusal parts are left unchanged.
+// string or an array of typed parts. textTypes names the part types that are
+// read ("refusal" parts carry their text in "refusal"); image, file and audio
+// parts are left unchanged.
 func responsesContent(item map[string]any, field string, index int, textTypes ...string) ([]textSlot, error) {
 	content, exists := item[field]
 	if !exists || content == nil {
@@ -562,15 +570,19 @@ func responsesContent(item map[string]any, field string, index int, textTypes ..
 			partType, _ := part["type"].(string)
 			switch {
 			case oneOf(textTypes, partType):
-				text, ok := part["text"].(string)
+				key := "text"
+				if partType == "refusal" {
+					key = "refusal"
+				}
+				text, ok := part[key].(string)
 				if !ok {
-					return nil, fmt.Errorf("openai input[%d].%s[%d] text is not a string", index, field, partIndex)
+					return nil, fmt.Errorf("openai input[%d].%s[%d] %s is not a string", index, field, partIndex, key)
 				}
 				slots = append(slots, textSlot{
 					suffix: fmt.Sprintf("-part-%d", partIndex), source: fmt.Sprintf(".%s[%d]", field, partIndex),
-					path: []any{field, partIndex, "text"}, text: text,
+					path: []any{field, partIndex, key}, text: text, refusal: partType == "refusal",
 				})
-			case partType == "input_image" || partType == "input_file" || partType == "input_audio" || partType == "refusal":
+			case partType == "input_image" || partType == "input_file" || partType == "input_audio":
 			default:
 				return nil, fmt.Errorf("openai input[%d].%s[%d] has unsupported type %q", index, field, partIndex, partType)
 			}
@@ -583,8 +595,16 @@ func responsesContent(item map[string]any, field string, index int, textTypes ..
 
 // --- Gemini generateContent ------------------------------------------------
 
-// geminiDataFields are the Part data fields; a part carries exactly one.
-var geminiDataFields = []string{"text", "inlineData", "fileData", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"}
+// geminiDataFields are the Part data fields, by their JSON names and the
+// snake_case spellings the API also accepts; a part carries exactly one.
+var geminiDataFields = map[string]string{
+	"text": "text", "inlineData": "inlineData", "inline_data": "inlineData",
+	"fileData": "fileData", "file_data": "fileData", "functionCall": "functionCall",
+	"function_call": "functionCall", "functionResponse": "functionResponse",
+	"function_response": "functionResponse", "executableCode": "executableCode",
+	"executable_code": "executableCode", "codeExecutionResult": "codeExecutionResult",
+	"code_execution_result": "codeExecutionResult",
+}
 
 func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 	contents, ok := arrayField(body, "contents")
@@ -626,7 +646,7 @@ func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 			if !ok {
 				return Request{}, fmt.Errorf("gemini contents[%d].parts[%d] is invalid", index, partIndex)
 			}
-			field, err := geminiDataField(part)
+			field, key, err := geminiDataField(part)
 			if err != nil {
 				return Request{}, fmt.Errorf("gemini contents[%d].parts[%d]: %w", index, partIndex, err)
 			}
@@ -646,13 +666,13 @@ func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 				slots = append(slots, geminiSlot{textSlot: slot})
 				authored = append(authored, slot)
 			case "functionResponse":
-				slot, wrap, err := geminiFunctionResponse(part, partIndex, base)
+				slot, wrap, err := geminiFunctionResponse(part[key], partIndex, key, base)
 				if err != nil {
 					return Request{}, fmt.Errorf("gemini contents[%d].parts[%d]: %w", index, partIndex, err)
 				}
 				slots = append(slots, geminiSlot{textSlot: slot, wrap: wrap})
 			case "codeExecutionResult":
-				result, ok := object(part["codeExecutionResult"])
+				result, ok := object(part[key])
 				if !ok {
 					return Request{}, fmt.Errorf("gemini contents[%d].parts[%d] codeExecutionResult is not an object", index, partIndex)
 				}
@@ -665,8 +685,8 @@ func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 					return Request{}, fmt.Errorf("gemini contents[%d].parts[%d] codeExecutionResult output is not a string", index, partIndex)
 				}
 				slot := base
-				slot.source += ".codeExecutionResult.output"
-				slot.path, slot.text, slot.toolText = []any{"parts", partIndex, "codeExecutionResult", "output"}, text, true
+				slot.source += "." + key + ".output"
+				slot.path, slot.text, slot.toolText = []any{"parts", partIndex, key, "output"}, text, true
 				slots = append(slots, geminiSlot{textSlot: slot})
 			default:
 				// inlineData, fileData, functionCall and executableCode are left unchanged.
@@ -701,20 +721,23 @@ func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 	return builder.finish(task, taskIndex >= 0, "gemini_generate_content")
 }
 
-func geminiDataField(part map[string]any) (string, error) {
-	found := ""
-	for _, field := range geminiDataFields {
-		if value, ok := part[field]; ok && value != nil {
-			if found != "" {
-				return "", fmt.Errorf("part carries both %s and %s", found, field)
-			}
-			found = field
+// geminiDataField returns the canonical name and the JSON key of the part's
+// data field.
+func geminiDataField(part map[string]any) (field, key string, err error) {
+	for name, value := range part {
+		canonical, ok := geminiDataFields[name]
+		if !ok || value == nil {
+			continue
 		}
+		if field != "" {
+			return "", "", fmt.Errorf("part carries both %s and %s", key, name)
+		}
+		field, key = canonical, name
 	}
-	if found == "" {
-		return "", errors.New("part has no supported data field")
+	if field == "" {
+		return "", "", errors.New("part has no supported data field")
 	}
-	return found, nil
+	return field, key, nil
 }
 
 // geminiFunctionResponse returns the text the model reads from a
@@ -723,8 +746,8 @@ func geminiDataField(part map[string]any) (string, error) {
 // is its JSON text. A rewritten whole object is written back as the
 // replacement object when the replacement is a JSON object, and as
 // {"output": replacement} otherwise.
-func geminiFunctionResponse(part map[string]any, partIndex int, base textSlot) (textSlot, func(string) any, error) {
-	functionResponse, ok := object(part["functionResponse"])
+func geminiFunctionResponse(value any, partIndex int, key string, base textSlot) (textSlot, func(string) any, error) {
+	functionResponse, ok := object(value)
 	if !ok {
 		return textSlot{}, nil, errors.New("functionResponse is not an object")
 	}
@@ -735,16 +758,16 @@ func geminiFunctionResponse(part map[string]any, partIndex int, base textSlot) (
 	slot := base
 	slot.toolText = true
 	if output, ok := response["output"].(string); ok {
-		slot.source += ".functionResponse.response.output"
-		slot.path, slot.text = []any{"parts", partIndex, "functionResponse", "response", "output"}, output
+		slot.source += "." + key + ".response.output"
+		slot.path, slot.text = []any{"parts", partIndex, key, "response", "output"}, output
 		return slot, nil, nil
 	}
 	encoded, err := marshal(response)
 	if err != nil {
 		return textSlot{}, nil, fmt.Errorf("encode functionResponse.response: %w", err)
 	}
-	slot.source += ".functionResponse.response"
-	slot.path, slot.text = []any{"parts", partIndex, "functionResponse", "response"}, string(encoded)
+	slot.source += "." + key + ".response"
+	slot.path, slot.text = []any{"parts", partIndex, key, "response"}, string(encoded)
 	wrap := func(replacement string) any {
 		if decoded, err := decodeObject([]byte(replacement)); err == nil {
 			return decoded
@@ -765,7 +788,7 @@ func decodeObject(raw []byte) (map[string]any, error) {
 	if err := decoder.Decode(&body); err != nil {
 		return nil, fmt.Errorf("invalid JSON request: %w", err)
 	}
-	if decoder.More() {
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("invalid JSON request: trailing data")
 	}
 	if body == nil {
@@ -838,7 +861,7 @@ func prefixPath(prefix, path []any) []any {
 func joinedText(slots []textSlot) (string, bool) {
 	texts := make([]string, 0, len(slots))
 	for _, slot := range slots {
-		if slot.toolText {
+		if slot.toolText || slot.refusal {
 			continue
 		}
 		texts = append(texts, slot.text)
