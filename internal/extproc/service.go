@@ -124,7 +124,7 @@ func (s *Server) processRequestBody(ctx context.Context, body []byte, endOfStrea
 	if err != nil {
 		return s.unsupported("context_security_unsupported_request")
 	}
-	if request.CandidateCount() == 0 {
+	if request.CandidateCount() == 0 && request.InstructionCount() == 0 {
 		s.metrics.ObserveDecision(s.config.Mode, policy.Decision{Kind: policy.PassThrough, Reason: "no_candidate_context"})
 		return bodyResponse(nil, receiptHeaders(policy.Receipt{Reason: "no_candidate_context"}))
 	}
@@ -133,6 +133,9 @@ func (s *Server) processRequestBody(ctx context.Context, body []byte, endOfStrea
 		RequestID: newRequestID(), TaskPrompt: request.TaskPrompt, Records: request.Records,
 	})
 	decision := policy.Decide(policy.Settings{Mode: s.config.Mode, OnSelectionError: s.config.OnSelectionError}, body, request, response, selectErr)
+	if selectErr == nil {
+		decision = policy.ApplyInstructions(s.config.Mode, body, request, response, decision)
+	}
 	s.metrics.ObserveDecision(s.config.Mode, decision)
 	if decision.Kind == policy.Block {
 		return blockResponse(decision.Reason)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/nextmoca"
@@ -20,13 +21,16 @@ const OmissionMarker = "[Next Moca omitted nonessential context for this request
 
 // Record kinds and provenance classes accepted by the hosted API.
 const (
-	kindUser       = "user_input"
-	kindModel      = "llm_response"
-	kindToolResult = "tool_result"
+	kindUser        = "user_input"
+	kindModel       = "llm_response"
+	kindToolResult  = "tool_result"
+	kindInstruction = "instruction"
 
-	sourceUser    = "user"
-	sourceTool    = "tool"
-	sourceUnknown = "unknown"
+	sourceUser      = "user"
+	sourceTool      = "tool"
+	sourceSystem    = "system"
+	sourceDeveloper = "developer"
+	sourceUnknown   = "unknown"
 )
 
 // Request is a parsed provider request with the context records sent for screening.
@@ -36,6 +40,10 @@ type Request struct {
 	Records    []nextmoca.Record
 	body       map[string]any
 	candidates []candidate
+	// instructions are system and developer text and tool descriptions. They
+	// are sent whole as kind "instruction" and rewritten only from the
+	// service's instructions[] block, never trimmed.
+	instructions []candidate
 }
 
 // candidate is one text field of the request body. path addresses the field
@@ -74,6 +82,38 @@ func Parse(raw []byte, headers http.Header, requested string) (Request, error) {
 
 // CandidateCount returns the number of context records that can be rewritten.
 func (r Request) CandidateCount() int { return len(r.candidates) }
+
+// InstructionCount returns the number of instruction records sent for screening.
+func (r Request) InstructionCount() int { return len(r.instructions) }
+
+// RewriteInstructions writes each returned instruction text into the field it
+// was read from, on top of body. An instruction with no returned text, or the
+// same text, is left unchanged. changed reports whether anything was written.
+func (r Request) RewriteInstructions(body []byte, texts map[string]string) (rewritten []byte, changed bool, err error) {
+	if len(r.instructions) == 0 || len(texts) == 0 {
+		return body, false, nil
+	}
+	root, err := decodeObject(body)
+	if err != nil {
+		return nil, false, err
+	}
+	for i := range r.instructions {
+		instruction := &r.instructions[i]
+		text, ok := texts[instruction.record.ID]
+		if !ok || text == instruction.record.Text {
+			continue
+		}
+		if err := setPath(root, instruction.path, text); err != nil {
+			return nil, false, fmt.Errorf("rewrite %s: %w", instruction.record.Source, err)
+		}
+		changed = true
+	}
+	if !changed {
+		return body, false, nil
+	}
+	rewritten, err = marshal(root)
+	return rewritten, err == nil, err
+}
 
 // HasCandidate reports whether id names one of the request's context records.
 func (r Request) HasCandidate(id string) bool {
@@ -167,6 +207,92 @@ func (b *builder) add(record nextmoca.Record, path []any, wrap func(string) any)
 	b.request.candidates = append(b.request.candidates, candidate{record: record, path: path, wrap: wrap})
 }
 
+// addInstruction registers one instruction text field. Whitespace-only text is
+// left unchanged.
+func (b *builder) addInstruction(sourceKind, source string, path []any, text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	record := nextmoca.Record{
+		ID: fmt.Sprintf("instruction-%d", len(b.request.instructions)), Kind: kindInstruction,
+		SourceKind: sourceKind, Source: source, Text: text,
+	}
+	b.request.Records = append(b.request.Records, record)
+	b.request.instructions = append(b.request.instructions, candidate{record: record, path: path})
+}
+
+// addSystemText registers a system or developer field that is a string or an
+// array of text parts (each {"type": ..., "text": ...}).
+func (b *builder) addSystemText(sourceKind, prefix string, path []any, value any) {
+	switch node := value.(type) {
+	case string:
+		b.addInstruction(sourceKind, prefix+pathSource(path), path, node)
+	case []any:
+		for index, partValue := range node {
+			part, ok := object(partValue)
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok {
+				partPath := append(append([]any{}, path...), index, "text")
+				b.addInstruction(sourceKind, prefix+pathSource(partPath), partPath, text)
+			}
+		}
+	case map[string]any:
+		// Gemini systemInstruction: {"parts": [{"text": ...}]}.
+		if parts, ok := node["parts"]; ok {
+			b.addSystemText(sourceKind, prefix, append(append([]any{}, path...), "parts"), parts)
+		}
+	}
+}
+
+// addToolDescriptions registers every string "description" under the
+// request's tools: tool, function and parameter descriptions, in key order.
+func (b *builder) addToolDescriptions(prefix string) {
+	value, ok := b.request.body["tools"]
+	if !ok {
+		return
+	}
+	var walk func(path []any, node any)
+	walk = func(path []any, node any) {
+		switch typed := node.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(typed))
+			for key := range typed {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				childPath := append(append([]any{}, path...), key)
+				if text, ok := typed[key].(string); ok && key == "description" {
+					b.addInstruction(sourceTool, prefix+pathSource(childPath), childPath, text)
+					continue
+				}
+				walk(childPath, typed[key])
+			}
+		case []any:
+			for index, child := range typed {
+				walk(append(append([]any{}, path...), index), child)
+			}
+		}
+	}
+	walk([]any{"tools"}, value)
+}
+
+// pathSource renders a body path as a source suffix: .tools[0].description.
+func pathSource(path []any) string {
+	var out strings.Builder
+	for _, part := range path {
+		switch typed := part.(type) {
+		case int:
+			fmt.Fprintf(&out, "[%d]", typed)
+		default:
+			fmt.Fprintf(&out, ".%v", typed)
+		}
+	}
+	return out.String()
+}
+
 func (b *builder) finish(task string, found bool, source string) (Request, error) {
 	if !found {
 		return Request{}, fmt.Errorf("%s has no user task", source)
@@ -230,16 +356,19 @@ func parseOpenAIChat(body map[string]any) (Request, error) {
 			continue
 		}
 		kind, sourceKind, ok := openAIRoleRecord(message.role)
-		if !ok {
-			continue
-		}
 		for _, slot := range message.slots {
+			path := prefixPath([]any{"messages", index}, slot.path)
+			if !ok {
+				builder.addInstruction(message.role, "openai_chat"+pathSource(path), path, slot.text)
+				continue
+			}
 			builder.add(nextmoca.Record{
 				ID: fmt.Sprintf("message-%d%s", index, slot.suffix), Kind: kind, SourceKind: sourceKind,
 				Source: fmt.Sprintf("openai_chat.messages[%d]%s", index, slot.source), Text: slot.text,
-			}, prefixPath([]any{"messages", index}, slot.path), nil)
+			}, path, nil)
 		}
 	}
+	builder.addToolDescriptions("openai_chat")
 	return builder.finish(task, taskIndex >= 0, "openai.messages")
 }
 
@@ -297,7 +426,7 @@ func openAIRoleRecord(role string) (kind, sourceKind string, candidate bool) {
 	case "tool", "function":
 		return kindToolResult, sourceTool, true
 	default:
-		// System and developer instructions are not sent for selection.
+		// System and developer text is sent as an instruction record instead.
 		return "", "", false
 	}
 }
@@ -340,6 +469,10 @@ func parseAnthropicMessages(body map[string]any) (Request, error) {
 	}
 
 	builder := newBuilder("anthropic_messages", body)
+	if system, ok := body["system"]; ok {
+		builder.addSystemText(sourceSystem, "anthropic_messages", []any{"system"}, system)
+	}
+	builder.addToolDescriptions("anthropic_messages")
 	for index, message := range parsed {
 		for _, slot := range message.slots {
 			kind, sourceKind := kindUser, sourceUser
@@ -470,7 +603,9 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 		return Request{}, errors.New("openai_responses requires input")
 	}
 	if prompt, ok := input.(string); ok && strings.TrimSpace(prompt) != "" {
-		return Request{Adapter: "openai_responses", TaskPrompt: prompt, body: body}, nil
+		builder := newBuilder("openai_responses", body)
+		builder.addResponsesInstructions()
+		return builder.finish(prompt, true, "openai_responses")
 	}
 	items, ok := input.([]any)
 	if !ok {
@@ -525,6 +660,7 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 	}
 
 	builder := newBuilder("openai_responses", body)
+	builder.addResponsesInstructions()
 	for index, item := range parsed {
 		if index == taskIndex {
 			continue
@@ -536,6 +672,10 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 		case "assistant":
 			kind, sourceKind = kindModel, sourceUnknown
 		case "system", "developer":
+			for _, slot := range item.slots {
+				path := prefixPath([]any{"input", index}, slot.path)
+				builder.addInstruction(item.role, "openai_responses"+pathSource(path), path, slot.text)
+			}
 			continue
 		}
 		for _, slot := range item.slots {
@@ -546,6 +686,15 @@ func parseOpenAIResponses(body map[string]any) (Request, error) {
 		}
 	}
 	return builder.finish(task, taskIndex >= 0, "openai_responses")
+}
+
+// addResponsesInstructions registers the top-level instructions field and the
+// tool descriptions of a Responses request.
+func (b *builder) addResponsesInstructions() {
+	if instructions, ok := b.request.body["instructions"].(string); ok {
+		b.addInstruction(sourceSystem, "openai_responses.instructions", []any{"instructions"}, instructions)
+	}
+	b.addToolDescriptions("openai_responses")
 }
 
 // responsesContent returns the text of a Responses item field that is a
@@ -701,6 +850,12 @@ func parseGeminiGenerateContent(body map[string]any) (Request, error) {
 	}
 
 	builder := newBuilder("gemini_generate_content", body)
+	for _, key := range []string{"systemInstruction", "system_instruction"} {
+		if system, ok := body[key]; ok {
+			builder.addSystemText(sourceSystem, "gemini", []any{key}, system)
+		}
+	}
+	builder.addToolDescriptions("gemini")
 	for index, content := range parsed {
 		for _, slot := range content.slots {
 			kind, sourceKind := kindUser, sourceUser
