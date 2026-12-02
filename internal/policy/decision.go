@@ -9,19 +9,23 @@ import (
 	"github.com/nextmoca/envoy-nextmoca-runtime-defense/internal/nextmoca"
 )
 
+// Kind is the action the bridge applies to a request.
 type Kind string
 
+// Actions the bridge can apply.
 const (
 	PassThrough Kind = "pass_through"
 	Transform   Kind = "transform"
 	Block       Kind = "block"
 )
 
+// Settings are the bridge options that affect a decision.
 type Settings struct {
 	Mode             string
 	OnSelectionError string
 }
 
+// Receipt is the decision summary carried in the x-nextmoca-* upstream headers.
 type Receipt struct {
 	Outcome         string
 	Reason          string
@@ -32,6 +36,7 @@ type Receipt struct {
 	SelectionID     string
 }
 
+// Decision is the action for one request, with the replacement body when it is rewritten.
 type Decision struct {
 	Kind    Kind
 	Body    []byte
@@ -39,6 +44,7 @@ type Decision struct {
 	Receipt Receipt
 }
 
+// Rewriter rewrites the context records of a parsed request.
 type Rewriter interface {
 	CandidateCount() int
 	HasCandidate(string) bool
@@ -46,7 +52,11 @@ type Rewriter interface {
 	RewriteSingleCandidate(string) ([]byte, error)
 }
 
-func Decide(settings Settings, original []byte, request Rewriter, response nextmoca.Response, selectErr error) Decision {
+// Decide maps the hosted response, or the error calling it, to an action for the request.
+func Decide(settings Settings, original []byte, request Rewriter, response *nextmoca.Response, selectErr error) Decision {
+	if response == nil {
+		response = &nextmoca.Response{}
+	}
 	receipt := Receipt{
 		Outcome: response.Outcome, TokensBefore: response.TokensBefore, TokensAfter: response.TokensAfter,
 		TokensSaved: response.TokensSaved, EngineLatencyMS: response.EngineLatencyMS, SelectionID: response.SelectionID,
@@ -54,30 +64,30 @@ func Decide(settings Settings, original []byte, request Rewriter, response nextm
 	mode := strings.ToLower(settings.Mode)
 	if selectErr != nil {
 		if isScreeningMode(mode) && strings.EqualFold(settings.OnSelectionError, "block") {
-			return block("selection_error_blocked", receipt)
+			return block("selection_error_blocked", &receipt)
 		}
-		return pass(original, "selection_error", receipt)
+		return pass(original, "selection_error", &receipt)
 	}
 	if mode == "shadow" {
-		return pass(original, "shadow", receipt)
+		return pass(original, "shadow", &receipt)
 	}
 
 	switch strings.ToLower(response.Outcome) {
 	case "selected", "engaged":
-		return selected(original, request, response, receipt)
+		return selected(original, request, response, &receipt)
 	case "sanitized_fallback":
-		return sanitized(mode, original, request, response, receipt)
+		return sanitized(mode, original, request, response, &receipt)
 	case "blocked":
 		if isScreeningMode(mode) {
-			return block("blocked_by_nextmoca", receipt)
+			return block("blocked_by_nextmoca", &receipt)
 		}
-		return pass(original, "blocked_observed_not_enforced", receipt)
+		return pass(original, "blocked_observed_not_enforced", &receipt)
 	default:
-		return pass(original, "unknown_delivery_outcome", receipt)
+		return pass(original, "unknown_delivery_outcome", &receipt)
 	}
 }
 
-func selected(original []byte, request Rewriter, response nextmoca.Response, receipt Receipt) Decision {
+func selected(original []byte, request Rewriter, response *nextmoca.Response, receipt *Receipt) Decision {
 	if response.FallbackUsed || len(response.Selected) == 0 {
 		return pass(original, "selection_not_deliverable", receipt)
 	}
@@ -97,7 +107,7 @@ func selected(original []byte, request Rewriter, response nextmoca.Response, rec
 	return transform(body, "selected", receipt)
 }
 
-func sanitized(mode string, original []byte, request Rewriter, response nextmoca.Response, receipt Receipt) Decision {
+func sanitized(mode string, original []byte, request Rewriter, response *nextmoca.Response, receipt *Receipt) Decision {
 	if !isScreeningMode(mode) {
 		return pass(original, "sanitized_fallback_observed_not_enabled", receipt)
 	}
@@ -116,17 +126,20 @@ func sanitized(mode string, original []byte, request Rewriter, response nextmoca
 
 func isScreeningMode(mode string) bool { return mode == "quarantine" || mode == "enforce" }
 
-func pass(body []byte, reason string, receipt Receipt) Decision {
-	receipt.Reason = reason
-	return Decision{Kind: PassThrough, Body: body, Reason: reason, Receipt: receipt}
+func pass(body []byte, reason string, receipt *Receipt) Decision {
+	r := *receipt
+	r.Reason = reason
+	return Decision{Kind: PassThrough, Body: body, Reason: reason, Receipt: r}
 }
 
-func transform(body []byte, reason string, receipt Receipt) Decision {
-	receipt.Reason = reason
-	return Decision{Kind: Transform, Body: body, Reason: reason, Receipt: receipt}
+func transform(body []byte, reason string, receipt *Receipt) Decision {
+	r := *receipt
+	r.Reason = reason
+	return Decision{Kind: Transform, Body: body, Reason: reason, Receipt: r}
 }
 
-func block(reason string, receipt Receipt) Decision {
-	receipt.Reason = reason
-	return Decision{Kind: Block, Reason: reason, Receipt: receipt}
+func block(reason string, receipt *Receipt) Decision {
+	r := *receipt
+	r.Reason = reason
+	return Decision{Kind: Block, Reason: reason, Receipt: r}
 }

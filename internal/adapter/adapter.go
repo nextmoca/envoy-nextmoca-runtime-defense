@@ -73,10 +73,10 @@ func Parse(raw []byte, headers http.Header, requested string) (Request, error) {
 }
 
 // CandidateCount returns the number of context records that can be rewritten.
-func (r Request) CandidateCount() int { return len(r.candidates) }
+func (r *Request) CandidateCount() int { return len(r.candidates) }
 
 // HasCandidate reports whether id names one of the request's context records.
-func (r Request) HasCandidate(id string) bool {
+func (r *Request) HasCandidate(id string) bool {
 	for i := range r.candidates {
 		if r.candidates[i].record.ID == id {
 			return true
@@ -89,7 +89,7 @@ func (r Request) HasCandidate(id string) bool {
 // returned excerpt, or by OmissionMarker when the service returned none. Each
 // replacement is written into the field the record was read from; a record
 // whose replacement equals its original text is left untouched.
-func (r Request) RewriteSelected(excerpts map[string]string) ([]byte, error) {
+func (r *Request) RewriteSelected(excerpts map[string]string) ([]byte, error) {
 	if len(r.candidates) == 0 {
 		return nil, errors.New("request has no candidate records")
 	}
@@ -118,7 +118,7 @@ func (r Request) RewriteSelected(excerpts map[string]string) ([]byte, error) {
 }
 
 // RewriteSingleCandidate replaces the only context record with the rendered context.
-func (r Request) RewriteSingleCandidate(rendered string) ([]byte, error) {
+func (r *Request) RewriteSingleCandidate(rendered string) ([]byte, error) {
 	if len(r.candidates) != 1 {
 		return nil, errors.New("sanitized fallback requires exactly one candidate record")
 	}

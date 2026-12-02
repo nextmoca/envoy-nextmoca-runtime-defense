@@ -29,7 +29,7 @@ func TestHTTPClientSelectSendsContractAndValidatesResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewHTTPClient(Config{Endpoint: server.URL, APIKey: "test-key", Mode: "quarantine", MaxContextTokens: 8192, CapacityTokens: 128000})
+	client := NewHTTPClient(&Config{Endpoint: server.URL, APIKey: "test-key", Mode: "quarantine", MaxContextTokens: 8192, CapacityTokens: 128000})
 	response, err := client.Select(context.Background(), Request{
 		RequestID:  "request-1",
 		TaskPrompt: "What is the code?",
@@ -50,7 +50,7 @@ func TestHTTPClientRejectsMismatchedResponseRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewHTTPClient(Config{Endpoint: server.URL, APIKey: "test-key", Mode: "active", MaxContextTokens: 1, CapacityTokens: 1})
+	client := NewHTTPClient(&Config{Endpoint: server.URL, APIKey: "test-key", Mode: "active", MaxContextTokens: 1, CapacityTokens: 1})
 	_, err := client.Select(context.Background(), Request{RequestID: "request-1", TaskPrompt: "task"})
 	if err == nil {
 		t.Fatal("Select() error = nil, want contract error")

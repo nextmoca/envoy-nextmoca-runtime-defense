@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -13,7 +14,7 @@ func TestQuarantineNeverRestoresRawContextAfterSanitizedFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	decision := Decide(Settings{Mode: "quarantine", OnSelectionError: "pass"}, []byte(`raw-body`), request, nextmoca.Response{
+	decision := Decide(Settings{Mode: "quarantine", OnSelectionError: "pass"}, []byte(`raw-body`), &request, &nextmoca.Response{
 		Outcome: "sanitized_fallback", RenderedContext: "", FallbackUsed: true,
 	}, nil)
 	if decision.Kind != Block || decision.Reason != "empty_sanitized_fallback" {
@@ -26,7 +27,7 @@ func TestSelectionFailureCanBeConfiguredToBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	decision := Decide(Settings{Mode: "enforce", OnSelectionError: "block"}, []byte(`raw-body`), request, nextmoca.Response{}, errors.New("timeout"))
+	decision := Decide(Settings{Mode: "enforce", OnSelectionError: "block"}, []byte(`raw-body`), &request, &nextmoca.Response{}, errors.New("timeout"))
 	if decision.Kind != Block || decision.Reason != "selection_error_blocked" {
 		t.Fatalf("decision = %#v", decision)
 	}
@@ -38,8 +39,8 @@ func TestActiveObservesSanitizedFallbackWithoutDroppingRequest(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 	original := []byte(`original-body`)
-	decision := Decide(Settings{Mode: "active"}, original, request, nextmoca.Response{Outcome: "sanitized_fallback"}, nil)
-	if decision.Kind != PassThrough || string(decision.Body) != string(original) {
+	decision := Decide(Settings{Mode: "active"}, original, &request, &nextmoca.Response{Outcome: "sanitized_fallback"}, nil)
+	if decision.Kind != PassThrough || !bytes.Equal(decision.Body, original) {
 		t.Fatalf("decision = %#v", decision)
 	}
 }
