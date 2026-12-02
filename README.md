@@ -29,13 +29,15 @@ The bridge:
 | `anthropic_messages` | Messages API `messages` plus `anthropic-version` | Yes |
 | `gemini_generate_content` | Gemini `contents` | Yes |
 
+System and developer instructions (`system` and `developer` messages, Responses `instructions`, Anthropic `system`, Gemini `systemInstruction`) and every tool and parameter description are sent whole as `instruction` records. They are never trimmed or replaced with the omission marker. When the hosted service quarantines a planted instruction inside one (on an operating point with instruction screening, in `quarantine` or `enforce` mode), the returned text is written into the same field; otherwise the field is unchanged.
+
 The task sent to Next Moca is the latest user turn that contains user-written
 text. Every other text field listed below is sent as a context record,
 including tool results that arrive after that turn in an agent tool loop.
 Each replacement is written back into the field it came from; the rest of the
 request is forwarded unchanged.
 
-| Adapter | Sent as context | Forwarded unchanged |
+| Adapter | Sent as context | Not sent as context |
 |---|---|---|
 | `openai_chat` | `user` and `assistant` text, including assistant refusals; `tool` and `function` results. Content may be a string or an array of `text` and `refusal` parts. | `system` and `developer` messages, `tool_calls`, null content, `image_url`, `input_audio` and `file` parts |
 | `openai_responses` | `user` and `assistant` messages (string, `input_text`, `output_text` or `refusal` parts); `function_call_output` and `custom_tool_call_output` (string or `input_text` parts) | `instructions`, `system` and `developer` messages, `function_call`, `custom_tool_call`, `reasoning`, image, file and audio parts |
