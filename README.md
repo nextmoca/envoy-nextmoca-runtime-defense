@@ -27,9 +27,32 @@ The bridge contains **no Next Moca selection, scanning, or enforcement engine**.
 | `openai_chat` | Chat Completions `messages` | Set explicitly, because a bare `messages` array is ambiguous |
 | `openai_responses` | Responses API `input` | Yes |
 | `anthropic_messages` | Messages API `messages` plus `anthropic-version` | Yes |
-| `gemini_generate_content` | Gemini `contents[].parts[].text` | Yes |
+| `gemini_generate_content` | Gemini `contents` | Yes |
 
-Only scalar text context is rewritten. Multimodal blocks and unsupported request shapes are left untouched by default, or rejected in screening modes when `NEXTMOCA_UNSUPPORTED_SHAPE=block`.
+System and developer instructions (`system` and `developer` messages, Responses `instructions`, Anthropic `system`, Gemini `systemInstruction`) and every tool and parameter description are sent whole as `instruction` records. They are never trimmed or replaced with the omission marker. When the hosted service quarantines a planted instruction inside one (on an operating point with instruction screening, in `quarantine` or `enforce` mode), the returned text is written into the same field; otherwise the field is unchanged.
+
+The task sent to Next Moca is the latest user turn that contains user-written
+text. Every other text field listed below is sent as a context record,
+including tool results that arrive after that turn in an agent tool loop.
+Each replacement is written back into the field it came from; the rest of the
+request is forwarded unchanged.
+
+| Adapter | Sent as context | Not sent as context |
+|---|---|---|
+| `openai_chat` | `user` and `assistant` text, including assistant refusals; `tool` and `function` results. Content may be a string or an array of `text` and `refusal` parts. | `system` and `developer` messages, `tool_calls`, null content, `image_url`, `input_audio` and `file` parts |
+| `openai_responses` | `user` and `assistant` messages (string, `input_text`, `output_text` or `refusal` parts); `function_call_output` and `custom_tool_call_output` (string or `input_text` parts) | `instructions`, `system` and `developer` messages, `function_call`, `custom_tool_call`, `reasoning`, image, file and audio parts |
+| `anthropic_messages` | `user` and `assistant` text; `tool_result` and `mcp_tool_result` content as a string or `text` blocks | top-level `system`, `tool_use`, `mcp_tool_use`, `thinking`, `redacted_thinking`, `image`, `document`, `search_result`, and server tool blocks |
+| `gemini_generate_content` | `text` parts of `user`, `model` and `function` turns; `functionResponse.response` (its `output` string when that is its only field, otherwise the whole object as JSON); `codeExecutionResult.output`. Part fields may use their camelCase or snake_case names. | `systemInstruction`, thought parts, `functionCall`, `executableCode`, `inlineData`, `fileData` |
+
+A rewritten Gemini `functionResponse.response` object is replaced by the
+returned object when the hosted response is a JSON object, and by
+`{"output": "<returned text>"}` otherwise.
+
+Requests the bridge cannot map are forwarded untouched by default, or
+rejected in screening modes when `NEXTMOCA_UNSUPPORTED_SHAPE=block`. These
+include unknown roles, unknown part, block or item types, content that is not
+a string, array or null, and a Gemini part that carries more than one data
+field.
 
 ## Quick Start
 

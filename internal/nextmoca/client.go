@@ -56,6 +56,14 @@ type SelectedRecord struct {
 	Excerpt  string `json:"excerpt"`
 }
 
+// Instruction is one entry of the response's instructions[] block: the text to
+// write back for an instruction record.
+type Instruction struct {
+	RecordID       string `json:"record_id"`
+	Text           string `json:"text"`
+	SecurityAction string `json:"security_action"`
+}
+
 type Response struct {
 	RequestID       string
 	SelectionID     string
@@ -67,6 +75,7 @@ type Response struct {
 	EngineLatencyMS float64
 	FallbackUsed    bool
 	Selected        []SelectedRecord
+	Instructions    []Instruction
 }
 
 type Selector interface {
@@ -98,7 +107,32 @@ func NewHTTPClient(config Config) *Client {
 	}
 }
 
+// errInstructionKindUnsupported is a 400 unknown_record_kind from a service
+// that predates the instruction record kind (2026-12).
+var errInstructionKindUnsupported = errors.New("hosted Next Moca does not accept instruction records")
+
+// Select sends the request. A service that predates the instruction record
+// kind rejects the whole call; the context records are then sent again
+// without the instruction records, so they are still screened.
 func (c *Client) Select(ctx context.Context, request Request) (Response, error) {
+	response, err := c.selectOnce(ctx, request)
+	if !errors.Is(err, errInstructionKindUnsupported) {
+		return response, err
+	}
+	records := make([]Record, 0, len(request.Records))
+	for _, record := range request.Records {
+		if record.Kind != "instruction" {
+			records = append(records, record)
+		}
+	}
+	if len(records) == 0 || len(records) == len(request.Records) {
+		return Response{}, err
+	}
+	request.Records = records
+	return c.selectOnce(ctx, request)
+}
+
+func (c *Client) selectOnce(ctx context.Context, request Request) (Response, error) {
 	if strings.TrimSpace(request.RequestID) == "" {
 		return Response{}, errors.New("request_id is required")
 	}
@@ -135,6 +169,12 @@ func (c *Client) Select(ctx context.Context, request Request) (Response, error) 
 	defer httpResponse.Body.Close()
 	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
 		c.breaker.Report(httpResponse.StatusCode >= http.StatusInternalServerError)
+		if httpResponse.StatusCode == http.StatusBadRequest {
+			detail, _ := io.ReadAll(io.LimitReader(httpResponse.Body, 4096))
+			if bytes.Contains(detail, []byte("unknown_record_kind")) {
+				return Response{}, errInstructionKindUnsupported
+			}
+		}
 		return Response{}, fmt.Errorf("hosted Next Moca returned HTTP %d", httpResponse.StatusCode)
 	}
 
@@ -204,6 +244,7 @@ func decodeResponse(raw []byte, expectedRequestID string) (Response, error) {
 		TokensSaved     *int             `json:"tokens_saved"`
 		EngineLatencyMS *float64         `json:"engine_latency_ms"`
 		Selected        []SelectedRecord `json:"selected"`
+		Instructions    []Instruction    `json:"instructions"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return Response{}, fmt.Errorf("decode select response: %w", err)
@@ -223,7 +264,7 @@ func decodeResponse(raw []byte, expectedRequestID string) (Response, error) {
 		RequestID: wire.RequestID, Outcome: wire.Outcome, FallbackUsed: *wire.FallbackUsed,
 		RenderedContext: *wire.RenderedContext, TokensBefore: *wire.TokensBefore,
 		TokensAfter: *wire.TokensAfter, TokensSaved: *wire.TokensSaved,
-		EngineLatencyMS: *wire.EngineLatencyMS, Selected: wire.Selected,
+		EngineLatencyMS: *wire.EngineLatencyMS, Selected: wire.Selected, Instructions: wire.Instructions,
 	}, nil
 }
 
